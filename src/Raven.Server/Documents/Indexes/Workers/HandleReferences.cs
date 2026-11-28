@@ -463,14 +463,16 @@ namespace Raven.Server.Documents.Indexes.Workers
                 if (indexed.Contains(key))
                     continue;
 
-                indexed.Add(key.Clone(queryContext.Documents.Allocator));
-
                 var item = GetItem(queryContext.Documents, key);
                 if (item == null)
+                {
+                    MarkAsHandled();
                     continue;
+                }
 
                 if (item.Etag > lastIndexedEtag)
                 {
+                    MarkAsHandled();
                     DisposeItem();
                     continue;
                 }
@@ -478,11 +480,19 @@ namespace Raven.Server.Documents.Indexes.Workers
                 if (ItemsAndReferencesAreUsingSameEtagPool && item.Etag > referencedItem.Etag)
                 {
                     // if the map worker already mapped this "doc" version it must be with this version of "referencedItem" and if the map worker didn't mapped the "doc" so it will process it later
+                    // not marked as handled, it may still need to be indexed for a newer referenced item in this transaction
                     DisposeItem();
                     continue;
                 }
 
+                MarkAsHandled();
+
                 yield return item;
+
+                void MarkAsHandled()
+                {
+                    indexed.Add(key.Clone(queryContext.Documents.Allocator));
+                }
 
                 void DisposeItem()
                 {
