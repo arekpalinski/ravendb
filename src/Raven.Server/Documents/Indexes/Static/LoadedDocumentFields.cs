@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Raven.Client;
 using Raven.Server.ServerWide;
 using Sparrow;
 using Sparrow.Binary;
@@ -328,6 +329,13 @@ namespace Raven.Server.Documents.Indexes.Static
 
             // document id is exposed to the map and its casing can change without any change in the document data
             Write(document.Id.Buffer, document.Id.Size);
+
+            // LoadDocument returns the document only by the name of its collection,
+            // and a resolved conflict can put it in another collection without deleting it first
+            if (document.TryGetMetadata(out var metadata) && metadata.TryGet(Constants.Documents.Metadata.Collection, out LazyStringValue collection))
+                Write(collection.Buffer, collection.Size);
+            else
+                WriteInt(-1);
 
             var data = document.Data;
             var prop = new BlittableJsonReaderObject.PropertyDetails();

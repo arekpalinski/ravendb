@@ -567,6 +567,153 @@ namespace SlowTests.Core.Indexing
 
         [RavenTheory(RavenTestCategory.Indexes)]
         [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
+        public void MetadataReadByCollectionAndFieldReadByAllDocs_ShouldReindexReferencingDocumentsOnAnyChange(Options options)
+        {
+            using (var store = GetDocumentStore(options))
+            {
+                const string indexName = "Orders/ByLastModifiedAndName";
+
+                store.Maintenance.Send(new PutIndexesOperation(new IndexDefinition
+                {
+                    Name = indexName,
+                    Maps =
+                    {
+                        @"from order in docs.Orders
+                          let byCollection = LoadDocument(order.CustomerId, ""Customers"")
+                          let byAllDocs = LoadDocument(order.SecondCustomerId, ""@all_docs"")
+                          select new { LastModified = MetadataFor(byCollection)[""@last-modified""], Name = byAllDocs.Name }"
+                    },
+                    Configuration = { [CompareLoadedFields] = "true" }
+                }));
+
+                using (var session = store.OpenSession())
+                {
+                    session.Store(new Customer { Name = "Customer" }, CustomerId);
+                    session.Store(new Order { CustomerId = CustomerId }, "orders/1");
+                    session.Store(new Order { SecondCustomerId = CustomerId }, "orders/2");
+                    session.SaveChanges();
+                }
+
+                Indexes.WaitForIndexing(store);
+
+                var attempts = GetMapReferenceAttempts(store, indexName);
+
+                ChangeCustomer(store, customer => customer.Notes = "changed");
+                Indexes.WaitForIndexing(store);
+
+                // both orders reference the customer, all of them are indexed again because of the one that read its metadata
+                Assert.Equal(attempts + 2, GetMapReferenceAttempts(store, indexName));
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Indexes)]
+        [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
+        public void LoadedDocumentCreatedAgainInAnotherCollection_ShouldBeLoadedOnlyByNameOfThatCollection(Options options)
+        {
+            using (var store = GetDocumentStore(options))
+            {
+                const string indexName = "Orders/ByCustomerAndSupplierNames";
+                const string id = "parties/1";
+
+                store.Maintenance.Send(new PutIndexesOperation(new IndexDefinition
+                {
+                    Name = indexName,
+                    Maps =
+                    {
+                        @"from order in docs.Orders
+                          let customer = LoadDocument(order.CustomerId, ""Customers"")
+                          let supplier = LoadDocument(order.SecondCustomerId, ""Suppliers"")
+                          select new { CustomerName = customer.Name, SupplierName = supplier.Name }"
+                    },
+                    Configuration = { [CompareLoadedFields] = "true" }
+                }));
+
+                using (var session = store.OpenSession())
+                {
+                    session.Store(new Customer { Name = "Name" }, id);
+                    session.Store(new Order { CustomerId = id }, "orders/1");
+                    session.Store(new Order { SecondCustomerId = id }, "orders/2");
+                    session.SaveChanges();
+                }
+
+                Indexes.WaitForIndexing(store);
+
+                Assert.Equal(1, Count("CustomerName"));
+                Assert.Equal(0, Count("SupplierName"));
+
+                using (var session = store.OpenSession())
+                {
+                    session.Delete(id);
+                    session.SaveChanges();
+                }
+
+                using (var session = store.OpenSession())
+                {
+                    // same values of the fields that the index reads
+                    session.Store(new Supplier { Name = "Name" }, id);
+                    session.SaveChanges();
+                }
+
+                Indexes.WaitForIndexing(store);
+
+                Assert.Equal(0, Count("CustomerName"));
+                Assert.Equal(1, Count("SupplierName"));
+
+                int Count(string field)
+                {
+                    using (var session = store.OpenSession())
+                        return session.Advanced.DocumentQuery<Order>(indexName).WhereEquals(field, "Name").Count();
+                }
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Indexes)]
+        [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
+        public void DeletedAttachmentWithKeyLongerThanAnyDocumentId_ShouldNotFailIndexLoadingByAllDocs(Options options)
+        {
+            using (var store = GetDocumentStore(options))
+            {
+                const string indexName = "Orders/ByAnyDocument";
+
+                var customerId = "customers/" + new string((char)97, 300);
+                var attachmentName = new string((char)98, 300) + ".txt";
+
+                store.Maintenance.Send(new PutIndexesOperation(new IndexDefinition
+                {
+                    Name = indexName,
+                    Maps =
+                    {
+                        @"from order in docs.Orders
+                          let loaded = LoadDocument(order.CustomerId, ""@all_docs"")
+                          select new { Country = loaded.Country }"
+                    },
+                    Configuration = { [CompareLoadedFields] = "true" }
+                }));
+
+                using (var session = store.OpenSession())
+                {
+                    session.Store(new Customer { Country = "PL" }, customerId);
+                    session.Store(new Order { CustomerId = customerId }, "orders/1");
+                    session.SaveChanges();
+                }
+
+                using (var stream = new MemoryStream(Encoding.UTF8.GetBytes("content")))
+                    store.Operations.Send(new PutAttachmentOperation(customerId, attachmentName, stream, "text/plain"));
+
+                Indexes.WaitForIndexing(store);
+
+                // its tombstone is one of the tombstones of all documents that the index goes through
+                store.Operations.Send(new DeleteAttachmentOperation(customerId, attachmentName));
+
+                Indexes.WaitForIndexing(store);
+
+                using (var session = store.OpenSession())
+                    Assert.Equal(1, session.Advanced.DocumentQuery<Order>(indexName).WhereEquals("Country", "PL").Count());
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Indexes)]
+        [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
         public void JavaScriptIndex_ShouldReindexReferencingDocumentsOnAnyChange(Options options)
         {
             using (var store = GetDocumentStore(options))
@@ -899,6 +1046,11 @@ namespace SlowTests.Core.Indexing
             public string SecondCustomerId { get; set; }
 
             public bool IncludeVat { get; set; }
+        }
+
+        private class Supplier
+        {
+            public string Name { get; set; }
         }
 
         private class Invoice

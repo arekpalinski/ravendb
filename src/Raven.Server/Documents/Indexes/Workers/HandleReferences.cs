@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -254,7 +254,7 @@ namespace Raven.Server.Documents.Indexes.Workers
                                         }
 
                                         // set only when the index compares the fields read from the documents loaded from this collection
-                                        var loadedDocumentStates = GetLoadedDocumentStates(referencedCollection);
+                                        var loadedDocumentStates = GetLoadedDocumentStates(referencedCollection, referencedItem);
                                         Slice loadedDocumentKey = default;
                                         var updateLoadedDocumentState = false;
 
@@ -459,13 +459,18 @@ namespace Raven.Server.Documents.Indexes.Workers
             return (moreWorkFound, batchContinuationResult);
         }
 
-        private LoadedDocumentStates GetLoadedDocumentStates(CollectionName referencedCollection)
+        private unsafe LoadedDocumentStates GetLoadedDocumentStates(CollectionName referencedCollection, Reference referencedItem)
         {
             if (ReferencedItemsAreDocuments == false)
                 return null;
 
             var states = CurrentIndexingScope.Current.LoadedDocumentStates;
             if (states == null || states.Fields.IsWholeDocumentRead(referencedCollection.Name))
+                return null;
+
+            // tombstones of all documents include the ones of attachments and revisions, their keys can be longer than any document id
+            var key = referencedItem.Key;
+            if (key.Size > DocumentIdWorker.MaxIdSize && Encodings.Utf8.GetCharCount(key.Buffer, key.Size) > DocumentIdWorker.MaxIdSize)
                 return null;
 
             return states;
