@@ -163,7 +163,9 @@ namespace Raven.Server.Documents.Indexes.Workers
                 // When opening the read transaction for a single map covering all of its referenced collections,
                 // we can efficiently skip indexing documents that have already been indexed.
                 var readTransaction = queryContext.OpenReadTransaction();
-                var indexed = new HashSet<Slice>(SliceComparer.Instance);
+                // the value is the etag that a referenced item must have for the document to be looked at again,
+                // long.MaxValue when it was already handled in this transaction
+                var indexed = new Dictionary<Slice, long>(SliceComparer.Instance);
 
                 try
                 {
@@ -442,7 +444,7 @@ namespace Raven.Server.Documents.Indexes.Workers
                 }
                 finally
                 {
-                    foreach (var slice in indexed)
+                    foreach (var slice in indexed.Keys)
                     {
                         slice.Release(queryContext.Documents.Allocator);
                     }
@@ -525,7 +527,7 @@ namespace Raven.Server.Documents.Indexes.Workers
             DeleteReferences(collection, stats, queryContext.Documents, indexContext);
         }
 
-        private static void RenewTransactionIfNeeded(QueryOperationContext queryContext, Index.CanContinueBatchResult batchContinuationResult, HashSet<Slice> indexed, ref IDisposable readTransaction)
+        private static void RenewTransactionIfNeeded(QueryOperationContext queryContext, Index.CanContinueBatchResult batchContinuationResult, Dictionary<Slice, long> indexed, ref IDisposable readTransaction)
         {
             if (batchContinuationResult != Index.CanContinueBatchResult.RenewTransaction)
                 return;
@@ -534,7 +536,7 @@ namespace Raven.Server.Documents.Indexes.Workers
             readTransaction = null; // prevent double dispose in case of an error
             toDispose.Dispose();
 
-            foreach (var slice in indexed)
+            foreach (var slice in indexed.Keys)
             {
                 slice.Release(queryContext.Documents.Allocator);
             }
@@ -546,14 +548,14 @@ namespace Raven.Server.Documents.Indexes.Workers
         }
 
         private IEnumerable<IndexItem> GetItemsFromCollectionThatReference(QueryOperationContext queryContext, TransactionOperationContext indexContext,
-            string collection, Reference referencedItem, long lastIndexedEtag, HashSet<Slice> indexed, ReferencesState.ReferenceState referenceState, IndexingStatsScope stats)
+            string collection, Reference referencedItem, long lastIndexedEtag, Dictionary<Slice, long> indexed, ReferencesState.ReferenceState referenceState, IndexingStatsScope stats)
         {
             var lastProcessedItemId = referenceState?.GetLastProcessedItemId(referencedItem);
 
             foreach (var key in _referencesStorage.GetItemKeysFromCollectionThatReference(collection, referencedItem.Key, indexContext.Transaction, lastProcessedItemId))
             {
                 // we check if we already indexed the document BEFORE we fetch it from the disk.
-                if (indexed.Contains(key))
+                if (indexed.TryGetValue(key, out var handledUntilEtag) && handledUntilEtag > referencedItem.Etag)
                     continue;
 
                 var item = GetItem(queryContext.Documents, key);
@@ -573,7 +575,8 @@ namespace Raven.Server.Documents.Indexes.Workers
                 if (ItemsAndReferencesAreUsingSameEtagPool && item.Etag > referencedItem.Etag)
                 {
                     // if the map worker already mapped this "doc" version it must be with this version of "referencedItem" and if the map worker didn't mapped the "doc" so it will process it later
-                    // not marked as handled, it may still need to be indexed for a newer referenced item in this transaction
+                    // it still needs to be indexed for a newer referenced item in this transaction, it isn't fetched again for the older ones
+                    MarkAsHandled(untilEtag: item.Etag);
                     DisposeItem();
                     continue;
                 }
@@ -582,9 +585,12 @@ namespace Raven.Server.Documents.Indexes.Workers
 
                 yield return item;
 
-                void MarkAsHandled()
+                void MarkAsHandled(long untilEtag = long.MaxValue)
                 {
-                    indexed.Add(key.Clone(queryContext.Documents.Allocator));
+                    if (indexed.ContainsKey(key))
+                        indexed[key] = untilEtag;
+                    else
+                        indexed.Add(key.Clone(queryContext.Documents.Allocator), untilEtag);
                 }
 
                 void DisposeItem()
