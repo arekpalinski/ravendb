@@ -106,6 +106,9 @@ namespace Raven.Server.Documents.Indexes.Workers
 
         protected virtual bool ItemsAndReferencesAreUsingSameEtagPool => true;
 
+        // compare exchange references worker derives from the documents one
+        private bool ReferencedItemsAreDocuments => ReferenceEquals(_referencesStorage, _indexStorage.ReferencesForDocuments);
+
         // a referenced item that already existed when the index was created is loaded by the map step
         protected virtual bool ReferencedItemExistedOnIndexCreation(long referencedItemEtag) => _indexStorage.LowerThanLastDatabaseEtagOnIndexCreation(referencedItemEtag);
 
@@ -248,6 +251,44 @@ namespace Raven.Server.Documents.Indexes.Workers
                                             continue;
                                         }
 
+                                        // set only when the index compares the fields read from the documents loaded from this collection
+                                        var loadedDocumentStates = GetLoadedDocumentStates(referencedCollection);
+                                        Slice loadedDocumentKey = default;
+                                        var updateLoadedDocumentState = false;
+
+                                        using var loadedDocumentKeyScope = loadedDocumentStates != null
+                                            ? DocumentIdWorker.GetLoweredIdSliceFromId(queryContext.Documents, referencedItem.Key, out loadedDocumentKey)
+                                            : default;
+
+                                        if (loadedDocumentStates != null)
+                                        {
+                                            var loadedDocumentState = loadedDocumentStates.Get(collection, loadedDocumentKey, indexContext.Transaction);
+                                            if (loadedDocumentState.Kind != LoadedDocumentStateKind.None)
+                                            {
+                                                if (IsSameForReferencingItems(actionType, queryContext, loadedDocumentStates, loadedDocumentState, loadedDocumentKey, referencedItem))
+                                                {
+                                                    // the items referencing it were indexed with the same values of the fields they read from it
+                                                    lastEtag = referencedItem.Etag;
+                                                    inMemoryStats.UpdateLastEtag(lastEtag, actionType == ActionType.Tombstone);
+                                                    totalProcessedCount++;
+
+                                                    token.ThrowIfCancellationRequested();
+
+                                                    if (CanContinueReferenceBatch() == false)
+                                                        break;
+
+                                                    continue;
+                                                }
+
+                                                if (actionType == ActionType.Document)
+                                                {
+                                                    // if we stop in the middle, the items referencing it must be indexed again on the next attempt
+                                                    loadedDocumentStates.Set(collection, loadedDocumentKey, indexContext.Transaction, LoadedDocumentState.Dirty);
+                                                    updateLoadedDocumentState = true;
+                                                }
+                                            }
+                                        }
+
                                         var items = GetItemsFromCollectionThatReference(queryContext, indexContext, collection, referencedItem, lastIndexedEtag, indexed, referenceState, stats);
 
                                         var numberOfReferencedItemLoad = 0;
@@ -284,6 +325,12 @@ namespace Raven.Server.Documents.Indexes.Workers
 
                                                 numberOfReferencedItemLoad++;
 
+                                                if (loadedDocumentStates != null && updateLoadedDocumentState == false && actionType == ActionType.Document)
+                                                {
+                                                    loadedDocumentStates.Set(collection, loadedDocumentKey, indexContext.Transaction, LoadedDocumentState.Dirty);
+                                                    updateLoadedDocumentState = true;
+                                                }
+
                                                 var numberOfResults = 0;
                                                 try
                                                 {
@@ -306,6 +353,8 @@ namespace Raven.Server.Documents.Indexes.Workers
                                                         $"Failed to execute mapping function on {current.Id}. Exception: {e}");
                                                 }
 
+                                                CurrentIndexingScope.Current.UpdateLoadedDocumentStates();
+
                                                 totalSeenItemsCount += numberOfResults - (numberOfResults > 0).ToInt32();
                                                 totalSeenItemsCount += CurrentIndexingScope.Current.LoadedItemsCount;
                                                 CurrentIndexingScope.Current.LoadedItemsCount = 0;
@@ -319,6 +368,9 @@ namespace Raven.Server.Documents.Indexes.Workers
 
                                         if (earlyExit)
                                             break;
+
+                                        if (updateLoadedDocumentState)
+                                            UpdateLoadedDocumentState(queryContext, indexContext, loadedDocumentStates, collection, referencedCollection, loadedDocumentKey, referencedItem);
 
                                         lastEtag = referencedItem.Etag;
                                         inMemoryStats.UpdateLastEtag(lastEtag, actionType == ActionType.Tombstone);
@@ -403,6 +455,47 @@ namespace Raven.Server.Documents.Indexes.Workers
                 _referencesState.Clear(actionType);
 
             return (moreWorkFound, batchContinuationResult);
+        }
+
+        private LoadedDocumentStates GetLoadedDocumentStates(CollectionName referencedCollection)
+        {
+            if (ReferencedItemsAreDocuments == false)
+                return null;
+
+            var states = CurrentIndexingScope.Current.LoadedDocumentStates;
+            if (states == null || states.Fields.IsWholeDocumentRead(referencedCollection.Name))
+                return null;
+
+            return states;
+        }
+
+        private bool IsSameForReferencingItems(ActionType actionType, QueryOperationContext queryContext, LoadedDocumentStates states, LoadedDocumentState state, Slice key, Reference referencedItem)
+        {
+            if (actionType == ActionType.Tombstone)
+                return state.Kind == LoadedDocumentStateKind.Missing;
+
+            if (state.Kind != LoadedDocumentStateKind.Hash)
+                return false;
+
+            // when there is conflict, we need to apply same behavior as if the document would not exist
+            var document = _documentsStorage.Get(queryContext.Documents, key, throwOnConflict: false);
+
+            return document != null && document.Etag == referencedItem.Etag && states.Matches(document, state);
+        }
+
+        private void UpdateLoadedDocumentState(QueryOperationContext queryContext, TransactionOperationContext indexContext, LoadedDocumentStates states,
+            string collection, CollectionName referencedCollection, Slice key, Reference referencedItem)
+        {
+            // all items referencing the document were indexed with its current version
+
+            if (states.Fields.IsWholeDocumentRead(referencedCollection.Name))
+                return; // one of them read more than the remembered fields, the state stays dirty
+
+            var document = _documentsStorage.Get(queryContext.Documents, key, throwOnConflict: false);
+            if (document == null || document.Etag != referencedItem.Etag)
+                return;
+
+            states.Set(collection, key, indexContext.Transaction, states.CalculateState(document));
         }
 
         private void UpdateReferences(string collection, IndexingStatsScope stats, QueryOperationContext queryContext, TransactionOperationContext indexContext)

@@ -61,7 +61,31 @@ namespace Raven.Server.Documents.Indexes.Static
         }
 
         private Document _doc;
-        public BlittableJsonReaderObject BlittableJson { get; private set; }
+        private BlittableJsonReaderObject _blittableJson;
+
+        // set for a document returned by LoadDocument when the index compares the fields read from the loaded documents
+        private LoadedDocumentFields.Collection _loadedDocumentFields;
+
+        public BlittableJsonReaderObject BlittableJson
+        {
+            get
+            {
+                // whoever gets the document itself can read anything from it
+                _loadedDocumentFields?.MarkWholeDocumentRead();
+                return _blittableJson;
+            }
+            private set => _blittableJson = value;
+        }
+
+        internal void RecordReads(LoadedDocumentFields.Collection loadedDocumentFields)
+        {
+            _loadedDocumentFields = loadedDocumentFields;
+        }
+
+        internal void MarkWholeDocumentRead()
+        {
+            _loadedDocumentFields?.MarkWholeDocumentRead();
+        }
 
         public void EnsureMetadata()
         {
@@ -85,6 +109,7 @@ namespace Raven.Server.Documents.Indexes.Static
         public bool Set(Document document)
         {
             _doc = document;
+            _loadedDocumentFields = null;
             BlittableJson = document.Data;
             return true;
         }
@@ -96,6 +121,7 @@ namespace Raven.Server.Documents.Indexes.Static
 
         public bool TryGetDocument(out Document doc)
         {
+            _loadedDocumentFields?.MarkWholeDocumentRead();
             doc = _doc;
             return _doc != null;
         }
@@ -115,11 +141,20 @@ namespace Raven.Server.Documents.Indexes.Static
 
         protected override bool TryGetByName(string name, out object result)
         {
+            if (_loadedDocumentFields != null)
+            {
+                // metadata exposes the values that change on every write of the document
+                if (FastCompare(name, MetadataKeyIndex))
+                    _loadedDocumentFields.MarkWholeDocumentRead();
+                else
+                    _loadedDocumentFields.FieldRead(name);
+            }
+
             // Using ordinal ignore case versions to avoid the cast of calling String.Equals with non interned values.
             if (FastCompare(name, DocumentIdFieldNameIndex) ||
                 FastCompare(name, MetadataIdPropertyIndex))
             {
-                if (BlittableJson.TryGetMember(name, out result))
+                if (_blittableJson.TryGetMember(name, out result))
                 {
                     result = TypeConverter.ToDynamicType(result);
                     return true;
@@ -135,7 +170,7 @@ namespace Raven.Server.Documents.Indexes.Static
                 return true;
             }
 
-            bool getResult = BlittableJson.TryGetMember(name, out result);
+            bool getResult = _blittableJson.TryGetMember(name, out result);
 
             if (getResult == false && _doc != null)
             {
@@ -150,6 +185,10 @@ namespace Raven.Server.Documents.Indexes.Static
                     result = _doc.LastModified;
                 else
                     getResult = false;
+
+                // those change on every write of the document
+                if (getResult && FastCompare(name, MetadataIdIndex) == false)
+                    _loadedDocumentFields?.MarkWholeDocumentRead();
             }
 
             if (result == null)

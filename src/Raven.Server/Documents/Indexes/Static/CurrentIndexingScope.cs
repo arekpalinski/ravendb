@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -56,6 +56,12 @@ namespace Raven.Server.Documents.Indexes.Static
 
         public MismatchedReferencesWarningHandler MismatchedReferencesWarningHandler;
 
+        // set only for an indexing batch of an index that compares the fields read from the loaded documents
+        public LoadedDocumentStates LoadedDocumentStates { get; private set; }
+
+        // documents loaded by the map of the current item
+        private List<(Slice Key, Document Document, LoadedDocumentFields.Collection Fields)> _loadedDocuments;
+
         public readonly bool UseNormalizedIds;
 
         [ThreadStatic]
@@ -110,10 +116,78 @@ namespace Raven.Server.Documents.Indexes.Static
 
         public virtual bool SupportsSpatialFieldsCreation => true;
 
+        public void UseLoadedDocumentStates(LoadedDocumentFields fields, IndexStorage indexStorage)
+        {
+            LoadedDocumentStates = new LoadedDocumentStates(fields, indexStorage, UnmanagedBuffersPool);
+            _loadedDocuments = new List<(Slice Key, Document Document, LoadedDocumentFields.Collection Fields)>();
+        }
+
+        private void OnDocumentLoaded(Slice key, Document document, string collectionName, DynamicBlittableJson result)
+        {
+            if (_loadedDocuments == null)
+                return;
+
+            var fields = GetLoadedDocumentFields(collectionName);
+            result?.RecordReads(fields);
+
+            _loadedDocuments.Add((key, document, fields));
+        }
+
+        private string _lastLoadedCollectionName;
+        private string _lastLoadedSourceCollection;
+        private LoadedDocumentFields.Collection _lastLoadedDocumentFields;
+
+        private LoadedDocumentFields.Collection GetLoadedDocumentFields(string collectionName)
+        {
+            if (ReferenceEquals(collectionName, _lastLoadedCollectionName) && ReferenceEquals(SourceCollection, _lastLoadedSourceCollection))
+                return _lastLoadedDocumentFields;
+
+            _lastLoadedCollectionName = collectionName;
+            _lastLoadedSourceCollection = SourceCollection;
+
+            return _lastLoadedDocumentFields = AreReferencesHandledFor(collectionName)
+                ? LoadedDocumentStates.Fields.For(collectionName)
+                : LoadedDocumentStates.Fields.ForNotHandledCollection();
+        }
+
+        private bool AreReferencesHandledFor(string collectionName)
+        {
+            var referencedCollections = Index.GetReferencedCollections();
+            if (referencedCollections == null || referencedCollections.TryGetValue(SourceCollection, out var collections) == false)
+                return false;
+
+            foreach (var collection in collections)
+            {
+                if (string.Equals(collection.Name, collectionName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // has to be called after the map of an item was completed, while the documents read transaction is still open
+        public void UpdateLoadedDocumentStates()
+        {
+            if (_loadedDocuments == null || _loadedDocuments.Count == 0)
+                return;
+
+            foreach (var (key, document, fields) in _loadedDocuments)
+            {
+                // such document isn't covered by the state, every change of it reindexes the documents referencing it
+                if (fields.WholeDocumentRead)
+                    continue;
+
+                LoadedDocumentStates.OnLoaded(SourceCollection, key, document, IndexContext.Transaction);
+            }
+
+            _loadedDocuments.Clear();
+        }
+
 
         public void SetSourceCollection(string collection, IndexingStatsScope stats)
         {
             SourceCollection = collection;
+            _loadedDocuments?.Clear();
             _stats = stats;
             _loadDocumentStats = null;
             _loadAttachmentStats = null;
@@ -180,6 +254,9 @@ namespace Raven.Server.Documents.Indexes.Static
             if (document == null)
                 return DynamicNullObject.Null;
 
+            // attachments aren't covered by the state of a loaded document
+            document.MarkWholeDocumentRead();
+
             var id = GetSourceId(document);
 
             return new DynamicArray(LoadAttachments(id, GetAttachmentNames()));
@@ -221,6 +298,9 @@ namespace Raven.Server.Documents.Indexes.Static
         {
             if (document == null)
                 return DynamicNullObject.Null;
+
+            // attachments aren't covered by the state of a loaded document
+            document.MarkWholeDocumentRead();
 
             var id = GetSourceId(document);
 
@@ -264,6 +344,7 @@ namespace Raven.Server.Documents.Indexes.Static
 
                 if (document == null)
                 {
+                    OnDocumentLoaded(keySlice, null, collectionName, null);
                     return DynamicNullObject.Null;
                 }
 
@@ -278,6 +359,7 @@ namespace Raven.Server.Documents.Indexes.Static
                             MismatchedReferencesWarningHandler.HandleMismatchedReference(document, collectionName, id, collection);
                         }
 
+                        OnDocumentLoaded(keySlice, null, collectionName, null);
                         return DynamicNullObject.Null;
                     }
 
@@ -288,7 +370,10 @@ namespace Raven.Server.Documents.Indexes.Static
                 }
 
                 // we can't share one DynamicBlittableJson instance among all documents because we can have multiple LoadDocuments in a single scope
-                return new DynamicBlittableJson(document);
+                var result = new DynamicBlittableJson(document);
+                OnDocumentLoaded(keySlice, document, collectionName, result);
+
+                return result;
             }
         }
 
@@ -473,6 +558,7 @@ namespace Raven.Server.Documents.Indexes.Static
         {
             _javaScriptUtils?.Clear();
             _javaScriptUtils = null;
+            LoadedDocumentStates?.Dispose();
             Current = null;
         }
 

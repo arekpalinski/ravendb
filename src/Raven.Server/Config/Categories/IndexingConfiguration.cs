@@ -410,6 +410,12 @@ namespace Raven.Server.Config.Categories
         [ConfigurationEntry("Indexing.IndexEmptyEntries", ConfigurationEntryScope.ServerWideOrPerDatabaseOrPerIndex)]
         public bool IndexEmptyEntries { get; set; }
 
+        [Description("Remember which fields of documents loaded by LoadDocument are read by a static index and compare them when a loaded document changes. When none of those fields changed, the documents referencing it are not indexed again. The decision is made when the index is created.")]
+        [DefaultValue(false)]
+        [IndexUpdateType(IndexUpdateType.Reset)]
+        [ConfigurationEntry("Indexing.CompareLoadedFieldsOnReferenceChange", ConfigurationEntryScope.ServerWideOrPerDatabaseOrPerIndex)]
+        public bool CompareLoadedFieldsOnReferenceChange { get; set; }
+
         [Description("Set how faulty indexes should behave on database startup when they are loaded. By default they are not started.")]
         [DefaultValue(ErrorIndexStartupBehaviorType.Default)]
         [IndexUpdateType(IndexUpdateType.None)]
