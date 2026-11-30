@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using FastTests;
 using Raven.Client.Documents;
@@ -18,7 +19,7 @@ namespace LoadDocumentReferences.Benchmark;
 // Measures what one write to a document loaded by LoadDocument costs an index,
 // with and without Indexing.CompareLoadedFieldsOnReferenceChange.
 //
-// usage: LoadDocumentReferences.Benchmark [Corax|Lucene] [orders] [runs] [comparing-first]
+// usage: LoadDocumentReferences.Benchmark [Corax|Lucene] [orders] [runs] [comparing-first|storage-only]
 public static class Program
 {
     public static void Main(string[] args)
@@ -27,12 +28,14 @@ public static class Program
         var orders = args.Length > 1 ? int.Parse(args[1]) : 200_000;
         var runs = args.Length > 2 ? int.Parse(args[2]) : 3;
         var comparingFirst = args.Length > 3 && args[3] == "comparing-first";
+        var storageOnly = args.Length > 3 && args[3] == "storage-only";
 
         var results = new StringBuilder();
         results.AppendLine($"engine: {engine}, orders: {orders:#,#}, runs per case: {runs}, {RuntimeInfo()}");
 
         // the first run in the process pays for the server startup and JIT
-        Run(compareLoadedFields: false, Math.Min(orders, 5_000), runsCount: 1, new StringBuilder());
+        if (storageOnly == false)
+            Run(compareLoadedFields: false, Math.Min(orders, 5_000), runsCount: 1, new StringBuilder());
 
         foreach (var compareLoadedFields in comparingFirst ? new[] { true, false } : new[] { false, true })
             Run(compareLoadedFields, orders, runs, results);
@@ -42,7 +45,7 @@ public static class Program
             var harness = new Harness();
             try
             {
-                harness.Run(engine, ordersCount, runsCount, compareLoadedFields, output);
+                harness.Run(engine, ordersCount, runsCount, compareLoadedFields, storageOnly, output);
             }
             finally
             {
@@ -82,7 +85,7 @@ public class Harness : RavenTestBase
     {
     }
 
-    public void Run(string engine, int orders, int runs, bool compareLoadedFields, StringBuilder results)
+    public void Run(string engine, int orders, int runs, bool compareLoadedFields, bool storageOnly, StringBuilder results)
     {
         var mode = compareLoadedFields ? "comparing loaded fields" : "regular";
         Log($"--- {engine}, {mode} ---");
@@ -106,6 +109,12 @@ public class Harness : RavenTestBase
         results.AppendLine($"## {mode}");
         results.AppendLine();
         results.AppendLine($"initial indexing of {orders:#,#} orders ({documents.Customers:#,#} customers): {initialIndexing.TotalSeconds:0.0} s, index data file: {IndexDataFileSize() / 1024.0 / 1024.0:#,#} MB");
+        results.AppendLine();
+        AppendStorageReport(results);
+
+        if (storageOnly)
+            return;
+
         results.AppendLine();
         results.AppendLine("| case | orders referring to the written customer | orders indexed again | index stale for (median, range) | allocated by the indexing thread (managed / unmanaged) |");
         results.AppendLine("| --- | --- | --- | --- | --- |");
@@ -296,6 +305,66 @@ public class Harness : RavenTestBase
                 throw new InvalidOperationException($"Index is {stats.State} and stale after {sw.Elapsed}");
 
             Thread.Sleep(1);
+        }
+    }
+
+    // trees that keep what LoadDocument needs: the existing references and, when the loaded fields are compared, their hashes
+    private void AppendStorageReport(StringBuilder results)
+    {
+        var url = $"{_store.Urls[0]}/databases/{_store.Database}/debug/storage/environment/report?name={Uri.EscapeDataString(IndexName)}&type=Index&details=true";
+        string json;
+        using (var response = _store.GetRequestExecutor().HttpClient.GetAsync(url).GetAwaiter().GetResult())
+        {
+            json = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+            if (response.IsSuccessStatusCode == false)
+            {
+                results.AppendLine($"storage report failed with {(int)response.StatusCode}: {json.Substring(0, Math.Min(json.Length, 1500))}");
+                return;
+            }
+        }
+
+        var trees = new List<(string Name, long Entries, long Allocated, long Used)>();
+        long allTrees = 0;
+
+        using (var document = JsonDocument.Parse(json))
+            Collect(document.RootElement);
+
+        results.AppendLine("| tree | entries | allocated | used |");
+        results.AppendLine("| --- | --- | --- | --- |");
+
+        foreach (var (name, entries, allocated, used) in trees.OrderBy(x => x.Name, StringComparer.Ordinal))
+        {
+            if (name.StartsWith("&") || name.StartsWith("#") || name == "References" || name == "LoadedDocumentFields")
+                results.AppendLine($"| {name} | {entries:#,0} | {Format(allocated)} | {Format(used)} |");
+        }
+
+        results.AppendLine($"| all {trees.Count} trees of the index | | {Format(allTrees)} | |");
+
+        void Collect(JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    if (element.TryGetProperty("Name", out var name) && name.ValueKind == JsonValueKind.String &&
+                        element.TryGetProperty("NumberOfEntries", out var entries) &&
+                        element.TryGetProperty("AllocatedSpaceInBytes", out var allocated))
+                    {
+                        var used = element.TryGetProperty("UsedSpaceInBytes", out var usedProperty) && usedProperty.ValueKind == JsonValueKind.Number ? usedProperty.GetInt64() : 0;
+                        trees.Add((name.GetString(), entries.GetInt64(), allocated.GetInt64(), used));
+                        allTrees += allocated.GetInt64();
+                        return;
+                    }
+
+                    foreach (var property in element.EnumerateObject())
+                        Collect(property.Value);
+                    break;
+
+                case JsonValueKind.Array:
+                    foreach (var item in element.EnumerateArray())
+                        Collect(item);
+                    break;
+            }
         }
     }
 
