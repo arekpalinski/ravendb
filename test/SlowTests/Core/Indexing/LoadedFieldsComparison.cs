@@ -324,6 +324,47 @@ namespace SlowTests.Core.Indexing
 
         [RavenTheory(RavenTestCategory.Indexes)]
         [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
+        public void FieldReadOnlyWhenAnotherOneIsNull_ShouldBeComparedSinceItIsRead(Options options)
+        {
+            using (var store = GetDocumentStore(options))
+            {
+                var index = new Orders_ByCustomerVatOrName();
+                index.Execute(store);
+
+                StoreCustomerWithOrders(store);
+                Indexes.WaitForIndexing(store);
+
+                var attempts = GetMapReferenceAttempts(store, index.IndexName);
+
+                // vat has a value, so the map doesn't get to the name
+                ChangeCustomer(store, customer => customer.Name = "Second");
+                Indexes.WaitForIndexing(store);
+
+                Assert.Equal(attempts, GetMapReferenceAttempts(store, index.IndexName));
+                Assert.Equal(OrdersCount, Count("PL-1"));
+
+                ChangeCustomer(store, customer => customer.Vat = null);
+                Indexes.WaitForIndexing(store);
+
+                Assert.Equal(attempts + OrdersCount, GetMapReferenceAttempts(store, index.IndexName));
+                Assert.Equal(OrdersCount, Count("Second"));
+
+                ChangeCustomer(store, customer => customer.Name = "Third");
+                Indexes.WaitForIndexing(store);
+
+                Assert.Equal(attempts + 2 * OrdersCount, GetMapReferenceAttempts(store, index.IndexName));
+                Assert.Equal(OrdersCount, Count("Third"));
+
+                int Count(string vatOrName)
+                {
+                    using (var session = store.OpenSession())
+                        return session.Query<Result, Orders_ByCustomerVatOrName>().Count(x => x.Vat == vatOrName);
+                }
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Indexes)]
+        [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
         public void IndexReadingMetadataOfLoadedDocument_ShouldReindexReferencingDocumentsOnAnyChange(Options options)
         {
             options.RunInMemory = false;
@@ -1099,6 +1140,22 @@ namespace SlowTests.Core.Indexing
 
                 if (compareLoadedFields)
                     Configuration[CompareLoadedFields] = "true";
+            }
+        }
+
+        private class Orders_ByCustomerVatOrName : AbstractIndexCreationTask<Order>
+        {
+            public Orders_ByCustomerVatOrName()
+            {
+                Map = orders => from order in orders
+                                let customer = LoadDocument<Customer>(order.CustomerId)
+                                select new Result
+                                {
+                                    Country = customer.Country,
+                                    Vat = customer.Vat ?? customer.Name
+                                };
+
+                Configuration[CompareLoadedFields] = "true";
             }
         }
 
