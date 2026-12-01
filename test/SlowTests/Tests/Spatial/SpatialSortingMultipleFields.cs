@@ -189,7 +189,7 @@ namespace SlowTests.Tests.Spatial
                     // wait for the reset indexes to replace the legacy ones before waiting for them to catch up
                     foreach (var indexName in new[] { shopsIndex.IndexName, peopleIndex.IndexName })
                     {
-                        var version = WaitForValue(() => database.IndexStore.GetIndex(indexName)?.Definition.Version, IndexDefinitionBaseServerSide.IndexVersion.SpatialSortByNearestPoint_72);
+                        var version = WaitForValue(() => database.IndexStore.GetIndex(indexName)?.Definition.Version, IndexDefinitionBaseServerSide.IndexVersion.CurrentVersion);
                         Assert.True(IndexDefinitionBaseServerSide.IndexVersion.IsSpatialSortByNearestPointSupported((long)version));
                     }
 

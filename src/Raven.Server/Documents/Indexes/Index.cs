@@ -997,6 +997,7 @@ namespace Raven.Server.Documents.Indexes
                 MaxNumberOfOutputsPerDocument = _indexStorage.ReadMaxNumberOfOutputsPerDocument(tx);
                 ArchivedDataProcessingBehavior = _indexStorage.ReadArchivedDataProcessingBehavior(tx);
                 CoraxComplexFieldIndexingBehavior = _indexStorage.ReadCoraxComplexFieldIndexingBehavior(tx);
+                LoadedDocumentFields = _indexStorage.ReadLoadedDocumentFields(tx);
             }
         }
 
@@ -2536,6 +2537,9 @@ namespace Raven.Server.Documents.Indexes
                 using (var tx = indexContext.OpenWriteTransaction())
                 using (CurrentIndexingScope.Current = CreateIndexingScope(indexContext, context))
                 {
+                    if (LoadedDocumentFields != null)
+                        CurrentIndexingScope.Current.UseLoadedDocumentStates(LoadedDocumentFields, _indexStorage);
+
                     var writeOperation = new Lazy<IndexWriteOperationBase>(() =>
                     {
                         var writer = IndexPersistence.OpenIndexWriter(indexContext.Transaction.InnerTransaction, indexContext);
@@ -4670,7 +4674,10 @@ namespace Raven.Server.Documents.Indexes
         }
 
         public IndexingConfiguration.CoraxComplexFieldIndexingBehavior CoraxComplexFieldIndexingBehavior { get; private set; }
-        
+
+        // null when the index doesn't compare the fields read from the documents returned by LoadDocument
+        internal LoadedDocumentFields LoadedDocumentFields { get; private set; }
+
         public ArchivedDataProcessingBehavior ArchivedDataProcessingBehavior { get; private set; }
 
         internal ArchivedDataProcessingBehavior GetDefaultArchivedDataProcessingBehavior()

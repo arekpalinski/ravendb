@@ -173,6 +173,8 @@ namespace Raven.Server.Documents.Indexes.Workers
                                         collectionStats.AddMapError(current.Id, $"Failed to execute mapping function on {current.Id}. Exception: {e}");
                                     }
 
+                                    currentIndexingScope.UpdateLoadedDocumentStates();
+
                                     // Include the processed fanout results as well. We might not have seen more documents
                                     // on disk, but we certainly processed more than usual. Since fanouts might be big,
                                     // it's better to account for them too.

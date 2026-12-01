@@ -51,6 +51,8 @@ namespace Raven.Server.Documents.Indexes
             public const string CompareExchangeReferenceTombstonePrefix = "^";
 
             public const string CompareExchangeReferenceCollectionPrefix = "@";
+
+            public const string LoadedDocumentStatePrefix = "&";
         }
 
         private readonly RavenLogger _logger;
@@ -171,6 +173,26 @@ namespace Raven.Server.Documents.Indexes
                     AssertAndPersistAnalyzer(configurationTree, RavenConfiguration.GetKey(x => x.Indexing.DefaultSearchAnalyzer), _index.Configuration.DefaultSearchAnalyzer, Raven.Client.Constants.Documents.Indexing.Analyzers.DefaultSearch);
                     PersistArchivedDataProcessingBehavior(configurationTree, _index.GetDefaultArchivedDataProcessingBehavior());
                     PersistCoraxComplexFieldIndexingBehavior(configurationTree);
+                    PersistLoadedFieldsComparison(configurationTree);
+                }
+
+                void PersistLoadedFieldsComparison(Tree configurationTree)
+                {
+                    // decided only when the index is created, the states of the loaded documents must be maintained from the first indexed document
+                    // an index without this key doesn't do it, regardless of the current configuration
+                    if (_environment.IsNew == false)
+                        return;
+
+                    if (_index.Type is not (IndexType.Map or IndexType.MapReduce) || _index.SourceType != IndexSourceType.Documents)
+                        return;
+
+                    if (IndexDefinitionBaseServerSide.IndexVersion.IsLoadedFieldsComparisonSupported(_index.Definition.Version) == false)
+                        return;
+
+                    if (_index.Configuration.CompareLoadedFieldsOnReferenceChange == false)
+                        return;
+
+                    configurationTree.Add(IndexSchema.CompareLoadedFields, bool.TrueString);
                 }
 
                 void AssertAndPersistAnalyzer(Tree configurationTree, string configurationKey, string expectedAnalyzer, string defaultAnalyzer)
@@ -593,6 +615,51 @@ namespace Raven.Server.Documents.Indexes
             }
             
             return persistedArchivedDataProcessingBehavior;
+        }
+
+        public LoadedDocumentFields ReadLoadedDocumentFields(RavenTransaction tx)
+        {
+            var configurationTree = tx.InnerTransaction.ReadTree(IndexSchema.ConfigurationTree);
+            if (configurationTree == null || configurationTree.TryRead(IndexSchema.CompareLoadedFields, out _) == false)
+                return null;
+
+            var tree = tx.InnerTransaction.ReadTree(IndexSchema.LoadedDocumentFieldsTree);
+            if (tree == null || tree.TryRead(IndexSchema.LoadedDocumentFieldsTree, out var reader) == false)
+                return LoadedDocumentFields.Deserialize(null);
+
+            return LoadedDocumentFields.Deserialize(reader.AsStream());
+        }
+
+        public void WriteLoadedDocumentFields(RavenTransaction tx, LoadedDocumentFields fields)
+        {
+            var version = fields.Version;
+            if (version == fields.PersistedVersion)
+                return;
+
+            var tree = tx.InnerTransaction.CreateTree(IndexSchema.LoadedDocumentFieldsTree);
+            using (Slice.From(tx.InnerTransaction.Allocator, IndexSchema.LoadedDocumentFieldsTree, out Slice key))
+                tree.Add(key, new ReadOnlySpan<byte>(fields.Serialize()));
+
+            // not marked as persisted when the transaction is rolled back, so the next batch writes it again
+            tx.InnerTransaction.LowLevelTransaction.AfterCommitWhenNewTransactionsPrevented += _ => fields.PersistedVersion = version;
+        }
+
+        public unsafe LoadedDocumentState ReadLoadedDocumentState(RavenTransaction tx, string collection, Slice key)
+        {
+            var tree = tx.InnerTransaction.ReadTree(Constants.LoadedDocumentStatePrefix + collection);
+            if (tree == null || tree.TryRead(key, out var reader) == false)
+                return default;
+
+            if (reader.Length != sizeof(LoadedDocumentState))
+                throw new InvalidDataException($"Invalid size of a loaded document state in '{_index.Name}' index: {reader.Length}");
+
+            return *(LoadedDocumentState*)reader.Base;
+        }
+
+        public unsafe void WriteLoadedDocumentState(RavenTransaction tx, string collection, Slice key, LoadedDocumentState state)
+        {
+            var tree = tx.InnerTransaction.CreateTree(Constants.LoadedDocumentStatePrefix + collection);
+            tree.Add(key, new ReadOnlySpan<byte>(&state, sizeof(LoadedDocumentState)));
         }
 
         public IndexingConfiguration.CoraxComplexFieldIndexingBehavior ReadCoraxComplexFieldIndexingBehavior(RavenTransaction tx)
@@ -1186,6 +1253,10 @@ namespace Raven.Server.Documents.Indexes
 
             if (indexingScope.ReferencesByCollectionForCompareExchange != null)
                 ReferencesForCompareExchange.WriteReferences(indexingScope.ReferencesByCollectionForCompareExchange, tx);
+
+            // &Users (tree) - only when the index compares the fields read from the loaded documents
+            // |- addresses/1 (key) -> state of 'addresses/1' that all 'Users' referencing it were indexed with
+            indexingScope.LoadedDocumentStates?.Write(tx);
         }
 
         public void Rename(string name)
@@ -1378,6 +1449,10 @@ namespace Raven.Server.Documents.Indexes
             public const string ReferencesForCompareExchange = "ReferencesForCompareExchange";
 
             public const string LastDocumentEtagOnIndexCreationTree = "LastDocumentEtagOnIndexCreation";
+
+            public const string LoadedDocumentFieldsTree = "LoadedDocumentFields";
+
+            public const string CompareLoadedFields = "CompareLoadedFields";
 
             public const string VectorDimensionsTree = "VectorDimensions";
             public const string VectorSourceEmbeddingType = "VectorSourceEmbeddingType";
