@@ -984,6 +984,93 @@ namespace SlowTests.Core.Indexing
             }
         }
 
+        [RavenTheory(RavenTestCategory.Indexes)]
+        [RavenData(SearchEngineMode = RavenSearchEngineMode.All, DatabaseMode = RavenDatabaseMode.Single)]
+        public void IndexWithChainedLoadsAndLogicOnLoadedFields_ShouldHaveSameEntriesAsIndexThatDoesNotCompare(Options options)
+        {
+            const string parentId = "customers/parent";
+            const string otherParentId = "customers/other-parent";
+
+            using (var store = GetDocumentStore(options))
+            {
+                var comparing = new Orders_ByCustomerAndParent("Orders/ByCustomerAndParent/Comparing", compareLoadedFields: true);
+                var regular = new Orders_ByCustomerAndParent("Orders/ByCustomerAndParent/Regular", compareLoadedFields: false);
+
+                comparing.Execute(store);
+                regular.Execute(store);
+
+                using (var session = store.OpenSession())
+                {
+                    session.Store(new Customer { Name = "Parent", Country = "PL", Notes = "notes", Tags = new List<string>() }, parentId);
+                    session.Store(new Customer { Name = "Other parent", Country = "DE", Notes = "notes", Tags = new List<string>() }, otherParentId);
+                    session.Store(new Customer { Name = "Customer", Country = "IL", Vat = "IL-1", Notes = "notes", ParentId = parentId, Tags = new List<string> { "new" } }, CustomerId);
+                    session.SaveChanges();
+                }
+
+                StoreOrders(store);
+                AssertSameEntries();
+
+                // nothing that the map reads
+                AssertNotIndexedAgain(() => ChangeCustomer(store, customer => customer.Notes = "changed"));
+                AssertNotIndexedAgain(() => ChangeCustomer(store, customer => customer.Notes = "changed", parentId));
+
+                // the map reads the name of the parent only when the customer has no vat,
+                // but a field read from any loaded document is compared in all of them
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.Name = "Parent 2", parentId));
+
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.Vat = null));
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.Name = "Parent 3", parentId));
+
+                // read inside of a lambda
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.Tags.Add("vip")));
+
+                // the other parent is loaded from now on
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.ParentId = otherParentId));
+                AssertNotIndexedAgain(() => ChangeCustomer(store, customer => customer.Name = "Parent 4", parentId));
+                AssertIndexedAgain(() => ChangeCustomer(store, customer => customer.Country = "FR", otherParentId));
+
+                AssertIndexedAgain(() =>
+                {
+                    using (var session = store.OpenSession())
+                    {
+                        session.Delete(otherParentId);
+                        session.SaveChanges();
+                    }
+                });
+
+                void AssertNotIndexedAgain(Action write)
+                {
+                    var attempts = GetMapReferenceAttempts(store, comparing.IndexName);
+
+                    write();
+                    AssertSameEntries();
+
+                    Assert.Equal(attempts, GetMapReferenceAttempts(store, comparing.IndexName));
+                }
+
+                void AssertIndexedAgain(Action write)
+                {
+                    var attempts = GetMapReferenceAttempts(store, comparing.IndexName);
+
+                    write();
+                    AssertSameEntries();
+
+                    Assert.Equal(attempts + OrdersCount, GetMapReferenceAttempts(store, comparing.IndexName));
+                }
+
+                void AssertSameEntries()
+                {
+                    Indexes.WaitForIndexing(store);
+
+                    var expected = GetEntries(store, regular.IndexName).Select(x => x.ToString()).ToList();
+                    var actual = GetEntries(store, comparing.IndexName).Select(x => x.ToString()).ToList();
+
+                    Assert.Equal(OrdersCount, expected.Count);
+                    Assert.Equal(expected, actual);
+                }
+            }
+        }
+
         private static void RunIndexingBatches(Raven.Server.Documents.Indexes.Index index)
         {
             var batches = 0;
@@ -1076,6 +1163,10 @@ namespace SlowTests.Core.Indexing
             public int Tier { get; set; }
 
             public int Region { get; set; }
+
+            public string ParentId { get; set; }
+
+            public List<string> Tags { get; set; }
         }
 
         private class Order
@@ -1156,6 +1247,37 @@ namespace SlowTests.Core.Indexing
                                 };
 
                 Configuration[CompareLoadedFields] = "true";
+            }
+        }
+
+        private class Orders_ByCustomerAndParent : AbstractIndexCreationTask<Order>
+        {
+            private readonly string _indexName;
+
+            public override string IndexName => _indexName;
+
+            public Orders_ByCustomerAndParent(string indexName, bool compareLoadedFields)
+            {
+                _indexName = indexName;
+
+                Map = orders => from order in orders
+                                let customer = LoadDocument<Customer>(order.CustomerId)
+                                where customer != null
+                                let parent = LoadDocument<Customer>(customer.ParentId)
+                                let name = customer.Vat != null ? customer.Name : parent.Name
+                                let kind = customer.Tags.Any(tag => tag == "vip") ? "vip" : "regular"
+                                select new StoredResult
+                                {
+                                    OrderId = order.Id,
+                                    LoadedId = customer.Id,
+                                    Country = (name ?? "none") + "/" + (parent == null ? "root" : parent.Country),
+                                    Vat = kind
+                                };
+
+                StoreAllFields(FieldStorage.Yes);
+
+                if (compareLoadedFields)
+                    Configuration[CompareLoadedFields] = "true";
             }
         }
 
